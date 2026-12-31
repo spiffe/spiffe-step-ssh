@@ -1,0 +1,119 @@
+#!/bin/bash
+# Report deprecated key types used by spiffe-step-ssh. Changes nothing.
+#
+# Exit codes: 0 nothing found, 1 something needs attention, 2 something could not be checked
+
+# Update these as more algorithms get deprecated.
+DEPRECATED_SSH="ssh-dss ssh-ed25519 ecdsa-sha2-nistp256"
+DEPRECATED_X509="ED25519 prime256v1 secp224r1 dsaEncryption"
+# First step release that does not create P-256 CAs by default
+MIN_STEP_VERSION="0.31.1"
+
+SERVER_DIR="/etc/spiffe/step-ssh-server"
+HOST_RUNDIR="/var/run/spiffe/step-ssh"
+SSHD_CONF="/etc/ssh/sshd_config.d/50-spiffe-step-ssh.conf"
+
+FOUND=0
+FAILED=0
+CHECKED=0
+
+ok()   { echo "OK:      $*"; }
+info() { echo "INFO:    $*"; }
+warn() { echo "WARNING: $*"; FOUND=1; }
+fail() { echo "ERROR:   $*" >&2; FAILED=1; }
+
+# check <deprecated list> <description> <key type>
+check() {
+  CHECKED=1
+  if [[ -z "$3" ]]; then
+    fail "$2: could not read the key type"
+  elif [[ " $1 " == *" $3 "* ]]; then
+    warn "$2 uses $3"
+  else
+    ok "$2 uses $3"
+  fi
+}
+
+# Print the curve or, for keys without one, the algorithm of the certificate on stdin
+x509_key_type() {
+  openssl x509 -noout -text 2>/dev/null | awk -F': *' '
+    /Public Key Algorithm:/ { alg = $2 }
+    /ASN1 OID:/ { curve = $2 }
+    END { print (curve != "" ? curve : alg) }'
+}
+
+check_step_version() {
+  local version
+  if ! command -v step > /dev/null; then
+    info "step is not installed here. Use v${MIN_STEP_VERSION} or newer to create CAs"
+    return
+  fi
+  version="$(step version 2>/dev/null | sed -n 's#^Smallstep CLI/v\{0,1\}\([0-9][0-9.]*\).*#\1#p')"
+  if [[ -z "$version" ]]; then
+    fail "could not read the step version"
+  elif [[ "$(printf '%s\n' "$MIN_STEP_VERSION" "$version" | sort -V | head -n 1)" != "$MIN_STEP_VERSION" ]]; then
+    warn "step $version creates P-256 CAs. Upgrade to v${MIN_STEP_VERSION} or newer before creating a CA"
+  else
+    ok "step $version"
+  fi
+}
+
+check_server() {
+  local values="$1" instance name key
+  instance="$(basename "$(dirname "$values")")"
+  if ! command -v yq > /dev/null; then
+    fail "yq is needed to check $values"
+    return
+  fi
+  if [[ ! -r "$values" ]]; then
+    fail "can not read $values. Run as root"
+    return
+  fi
+  for name in ssh_host_ca ssh_user_ca; do
+    key="$(yq ".inject.certificates.${name}" "$values" | tr -d '"' | awk 'NF { print $1; exit }')"
+    [[ "$key" == "null" ]] && key=""
+    check "$DEPRECATED_SSH" "server $instance: $name" "$key"
+  done
+  for name in root_ca intermediate_ca; do
+    key="$(yq e ".inject.certificates.${name}" "$values" | x509_key_type)"
+    check "$DEPRECATED_X509" "server $instance: $name" "$key"
+  done
+}
+
+check_host() {
+  local key type ca svid
+  if [[ ! -r "$SSHD_CONF" ]]; then
+    fail "can not read $SSHD_CONF. Run as root"
+    return
+  fi
+  while read -r key; do
+    type="$(awk '{ print $1; exit }' "${key}.pub" 2>/dev/null)"
+    check "$DEPRECATED_SSH" "host key $key" "$type"
+    ca="$(ssh-keygen -L -f "${key}-cert.pub" 2>/dev/null | sed -n 's/^ *Signing CA: \([^ ]*\) .*(using \(.*\))$/\2/p')"
+    check "$DEPRECATED_SSH" "CA that signed ${key}-cert.pub" "$ca"
+  done < <(awk '$1 == "HostKey" { print $2 }' "$SSHD_CONF")
+  for svid in "$HOST_RUNDIR"/*/tls.crt; do
+    [[ -r "$svid" ]] || continue
+    type="$(x509_key_type < "$svid")"
+    # Set by SPIRE, not by spiffe-step-ssh, so only informational
+    [[ " $DEPRECATED_X509 " == *" $type "* ]] && info "SPIFFE certificate $svid uses $type. This is configured in SPIRE"
+  done
+}
+
+shopt -s nullglob
+servers=("$SERVER_DIR"/*/values.yaml)
+if [[ ${#servers[@]} -gt 0 ]]; then
+  check_step_version
+  for values in "${servers[@]}"; do
+    check_server "$values"
+  done
+fi
+
+[[ -e "$SSHD_CONF" ]] && check_host
+
+if [[ $CHECKED -eq 0 && $FAILED -eq 0 ]]; then
+  fail "found no spiffe-step-ssh server or host configuration. Run as root"
+fi
+
+[[ $FAILED -ne 0 ]] && exit 2
+exit $FOUND

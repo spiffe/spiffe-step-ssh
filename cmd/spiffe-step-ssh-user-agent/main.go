@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -273,12 +274,32 @@ func buildConfig(id, suffix, principal string) HAConfig {
 	return cfg
 }
 
+// signatureAlgorithm picks the JWS algorithm that matches the key. ECDSA keys must
+// use the algorithm for their curve or signing fails.
+func signatureAlgorithm(key crypto.Signer) (jose.SignatureAlgorithm, error) {
+	switch pub := key.Public().(type) {
+	case *ecdsa.PublicKey:
+		switch pub.Curve {
+		case elliptic.P256():
+			return jose.ES256, nil
+		case elliptic.P384():
+			return jose.ES384, nil
+		case elliptic.P521():
+			return jose.ES512, nil
+		}
+		return "", fmt.Errorf("unsupported ECDSA curve %s", pub.Curve.Params().Name)
+	case *rsa.PublicKey:
+		// Unlike ECDSA, RS256 works with any RSA key size.
+		return jose.RS256, nil
+	default:
+		return "", fmt.Errorf("unsupported SVID key type %T", pub)
+	}
+}
+
 func generateX5cToken(svidCerts []*x509.Certificate, svidPriv crypto.Signer, aud string, principal string) (string, error) {
-	var alg jose.SignatureAlgorithm
-	if _, ok := svidPriv.(*ecdsa.PrivateKey); ok {
-		alg = jose.ES256
-	} else {
-		alg = jose.RS256
+	alg, err := signatureAlgorithm(svidPriv)
+	if err != nil {
+		return "", err
 	}
 	var x5cBytes [][]byte
 	for _, cert := range svidCerts {
@@ -515,8 +536,14 @@ func runWorkflow(ctx context.Context, cfg HAConfig, cs CredentialSource) (*Resul
 		return nil, "", fmt.Errorf("failed to parse Step CA roots from fetched document")
 	}
 
-	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	pub, _ := ssh.NewPublicKey(priv.Public())
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to generate SSH key: %w", err)
+	}
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to convert SSH public key: %w", err)
+	}
 
 	stepTLSConfig := &tls.Config{
 		Certificates: []tls.Certificate{{

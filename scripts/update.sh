@@ -31,6 +31,10 @@ if [ "x${SPIFFE_STEP_SSH_FETCHCA_PORT}" != "x" ]; then
   SPIFFE_STEP_SSH_FETCHCA_URL="${SPIFFE_STEP_SSH_FETCHCA_URL}:${SPIFFE_STEP_SSH_FETCHCA_PORT}"
 fi
 
+# Host keys to generate and get signed, as a space separated list of <type>[:<bits>].
+# <type> is anything ssh-keygen -t supports. Without <bits>, ssh-keygen picks the size.
+SPIFFE_STEP_SSH_HOST_KEYS="${SPIFFE_STEP_SSH_HOST_KEYS:=rsa:4096 ecdsa:384}"
+
 # FIXME If *_URL doesn't start with HTTPS://, add it to make things easier to use.
 
 update-certs() {(
@@ -43,10 +47,20 @@ update-certs() {(
                 exit 1
         fi
 
-        # Generate keys if they dont exist
-        [ ! -f "${RUNDIR}/ssh_host_rsa_key" ] && ssh-keygen -q -N "" -t rsa -b 4096 -f "${RUNDIR}/ssh_host_rsa_key"
-        [ ! -f "${RUNDIR}/ssh_host_ecdsa_key" ] && ssh-keygen -q -N "" -t ecdsa -f "${RUNDIR}/ssh_host_ecdsa_key"
-        [ ! -f "${RUNDIR}/ssh_host_ed25519_key" ] && ssh-keygen -q -N "" -t ed25519 -f "${RUNDIR}/ssh_host_ed25519_key"
+        # Generate keys if they dont exist or are not the configured size
+        for spec in $SPIFFE_STEP_SSH_HOST_KEYS; do
+                type="${spec%%:*}"
+                bits=""
+                [[ "$spec" == *:* ]] && bits="${spec#*:}"
+                key="${RUNDIR}/ssh_host_${type}_key"
+                if [[ -f "$key" && -n "$bits" && "$(ssh-keygen -l -f "$key" | awk '{print $1}')" != "$bits" ]]; then
+                        echo "Replacing ${key}, it is not ${bits} bits"
+                        rm -f "$key" "${key}.pub" "${key}-cert.pub"
+                fi
+                if [[ ! -f "$key" ]]; then
+                        ssh-keygen -q -N "" -t "$type" ${bits:+-b "$bits"} -f "$key" || exit 1
+                fi
+        done
 
         openssl ec -in "${RUNDIR}/tls.key" -outform PEM -out "${RUNDIR}/tls.pem" || exit 1
 
@@ -54,21 +68,17 @@ update-certs() {(
         echo "CN: $CERTNAME"
 
         # Build signed certs
-        step ssh certificate -root="${RUNDIR}/step-ca.pem" --ca-url="${SPIFFE_STEP_SSH_URL}" "$CERTNAME" "${RUNDIR}/ssh_host_rsa_key.pub" --host --sign --x5c-cert="${RUNDIR}/tls.crt" --x5c-key="${RUNDIR}/tls.pem" --force || exit 1
-        step ssh certificate -root="${RUNDIR}/step-ca.pem" --ca-url="${SPIFFE_STEP_SSH_URL}" "$CERTNAME" "${RUNDIR}/ssh_host_ecdsa_key.pub" --host --sign --x5c-cert="${RUNDIR}/tls.crt" --x5c-key="${RUNDIR}/tls.pem" --force || exit 1
-        step ssh certificate -root="${RUNDIR}/step-ca.pem" --ca-url="${SPIFFE_STEP_SSH_URL}" "$CERTNAME" "${RUNDIR}/ssh_host_ed25519_key.pub" --host --sign --x5c-cert="${RUNDIR}/tls.crt" --x5c-key="${RUNDIR}/tls.pem" --force || exit 1
+        for spec in $SPIFFE_STEP_SSH_HOST_KEYS; do
+                step ssh certificate -root="${RUNDIR}/step-ca.pem" --ca-url="${SPIFFE_STEP_SSH_URL}" "$CERTNAME" "${RUNDIR}/ssh_host_${spec%%:*}_key.pub" --host --sign --x5c-cert="${RUNDIR}/tls.crt" --x5c-key="${RUNDIR}/tls.pem" --force || exit 1
+        done
 
         # Configure ssh if it isn't already
         mkdir -p /etc/ssh/sshd_config.d
 	tmpfile=$(mktemp /etc/ssh/sshd_config.d/.spiffe-step-ssh.XXXXXX)
-        cat > "$tmpfile" <<FEOF
-HostKey ${RUNDIR}/ssh_host_rsa_key
-HostKey ${RUNDIR}/ssh_host_ecdsa_key
-HostKey ${RUNDIR}/ssh_host_ed25519_key
-HostCertificate ${RUNDIR}/ssh_host_rsa_key-cert.pub
-HostCertificate ${RUNDIR}/ssh_host_ecdsa_key-cert.pub
-HostCertificate ${RUNDIR}/ssh_host_ed25519_key-cert.pub
-FEOF
+        for spec in $SPIFFE_STEP_SSH_HOST_KEYS; do
+                echo "HostKey ${RUNDIR}/ssh_host_${spec%%:*}_key"
+                echo "HostCertificate ${RUNDIR}/ssh_host_${spec%%:*}_key-cert.pub"
+        done > "$tmpfile"
 	mv "$tmpfile" /etc/ssh/sshd_config.d/50-spiffe-step-ssh.conf || exit 1
         grep 'Include /etc/ssh/sshd_config.d/\*.conf' /etc/ssh/sshd_config > /dev/null || echo 'Include /etc/ssh/sshd_config.d/*.conf' >> /etc/ssh/sshd_config
 

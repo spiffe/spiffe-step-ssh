@@ -33,6 +33,35 @@ spire-server entry create \
 make install
 ```
 
+## Key Types
+
+Host keys default to RSA 4096 and ECDSA P-384. To change them, set a space separated list of `<type>[:<bits>]` in `/etc/spiffe/step-ssh/default.env`, or in `/etc/spiffe/step-ssh/<instance>.conf` for one instance. For example, to also keep Ed25519:
+```
+SPIFFE_STEP_SSH_HOST_KEYS="rsa:4096 ecdsa:384 ed25519"
+```
+
+The type must be supported by `ssh-keygen`, `step` and `step-ca`.
+
+### Checking for deprecated keys
+
+NIST has deprecated elliptic curves smaller than 384 bits, including P-256 and Ed25519. To look for them on an SSH host or a spiffe-step-ssh server, run as root:
+```
+spiffe-step-ssh-check-keys
+```
+
+It changes nothing. It exits with 0 if nothing was found, 1 if something needs attention and 2 if something could not be checked.
+
+### Replacing the CA
+
+`step` older than v0.31.1 creates P-256 CA keys. Upgrading `step` does not change an existing CA. To replace one created by `setup-spiffe-step-ssh-server`:
+
+1. Save the output of `spiffe-step-ssh-get-cert-authority` for both `host` and `user`.
+2. Upgrade `step` to v0.31.1 or newer.
+3. Create the new CA under a temporary instance name: `setup-spiffe-step-ssh-server <temporary name>`. Do not start a service for it.
+4. Add the new CA lines it prints next to the old ones, in `known_hosts` on the clients and `authorized_keys` on the servers.
+5. In the new `values.yaml`, change `dnsNames` to match the old `values.yaml`. Back up the old `values.yaml` and `password.txt`, move the new ones into their place, and restart `spiffe-step-ssh-server@<instance>`.
+6. Once all host and user certificates have been reissued, remove the old CA lines.
+
 ## Diagram
 ![diagram](diagram.png)
 
